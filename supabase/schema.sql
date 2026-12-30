@@ -33,10 +33,18 @@ create table if not exists public.customer_enquiries (
   item_type text not null check (item_type in ('material', 'service')),
   quantity text check (quantity is null or char_length(quantity) <= 100),
   details text check (details is null or char_length(details) <= 2000),
+  privacy_consent boolean not null default false,
+  privacy_consent_at timestamptz,
+  privacy_notice_version text,
   status text not null default 'new' check (status in ('new', 'contacted', 'quoted', 'confirmed', 'completed', 'cancelled')),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table public.customer_enquiries
+  add column if not exists privacy_consent boolean not null default false,
+  add column if not exists privacy_consent_at timestamptz,
+  add column if not exists privacy_notice_version text;
 
 create index if not exists catalogue_active_order_idx
   on public.catalogue_items (is_active, item_type, sort_order, name);

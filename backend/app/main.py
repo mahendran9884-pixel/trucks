@@ -7,6 +7,7 @@ import smtplib
 import ssl
 import time
 from collections import defaultdict, deque
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from typing import Annotated
 from uuid import UUID
@@ -32,6 +33,7 @@ class Settings(BaseSettings):
     smtp_password: str = ""
     smtp_from_email: str = ""
     enquiry_email: str = "thebillionaireprashanth2007@gmail.com"
+    privacy_notice_version: str = "2026-10-23"
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     @property
@@ -45,8 +47,8 @@ api.add_middleware(
     CORSMiddleware,
     allow_origins=settings.origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Accept"],
 )
 
 
@@ -57,6 +59,12 @@ async def add_security_headers(request: Request, call_next):
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault("Pragma", "no-cache")
     return response
 
 
@@ -74,6 +82,14 @@ class EnquiryInput(BaseModel):
     item_id: UUID
     quantity: str | None = Field(default=None, max_length=100)
     details: str | None = Field(default=None, max_length=2000)
+    privacy_consent: bool
+
+    @field_validator("privacy_consent")
+    @classmethod
+    def require_privacy_consent(cls, value: bool) -> bool:
+        if value is not True:
+            raise ValueError("Privacy consent is required before submitting an enquiry.")
+        return value
 
     @field_validator("phone")
     @classmethod
@@ -163,8 +179,29 @@ def check_rate_limit(client_ip: str) -> None:
     while bucket and now - bucket[0] >= 3600:
         bucket.popleft()
     if len(bucket) >= max(1, settings.rate_limit_per_hour):
-        raise HTTPException(status_code=429, detail="Too many enquiries from this connection. Please try again later.")
+        oldest_request = bucket[0]
+        retry_after = max(1, int(3600 - (now - oldest_request)))
+        raise HTTPException(
+            status_code=429,
+            detail="Too many enquiries from this connection. Please try again later.",
+            headers={
+                "Retry-After": str(retry_after),
+                "X-RateLimit-Limit": str(max(1, settings.rate_limit_per_hour)),
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": str(int(now + retry_after)),
+            },
+        )
     bucket.append(now)
+
+
+def client_ip(request: Request) -> str:
+    forwarded_for = request.headers.get("x-vercel-forwarded-for")
+    if forwarded_for:
+        return forwarded_for.split(",", 1)[0].strip()
+    forwarded_for = request.headers.get("x-forwarded-for")
+    if forwarded_for:
+        return forwarded_for.split(",", 1)[0].strip()
+    return request.client.host if request.client else "unknown"
 
 
 def supabase_headers() -> dict[str, str]:
@@ -186,7 +223,7 @@ async def health() -> dict[str, str]:
 
 @api.post("/api/enquiries", status_code=status.HTTP_201_CREATED)
 async def submit_enquiry(payload: EnquiryInput, request: Request) -> dict[str, str | bool]:
-    check_rate_limit(request.client.host if request.client else "unknown")
+    check_rate_limit(client_ip(request))
     headers = supabase_headers()
     base_url = settings.supabase_url.rstrip("/") + "/rest/v1"
     timeout = httpx.Timeout(10.0, connect=5.0)
@@ -212,6 +249,9 @@ async def submit_enquiry(payload: EnquiryInput, request: Request) -> dict[str, s
                 "item_type": item["item_type"],
                 "quantity": payload.quantity,
                 "details": payload.details,
+                "privacy_consent": payload.privacy_consent,
+                "privacy_consent_at": datetime.now(timezone.utc).isoformat(),
+                "privacy_notice_version": settings.privacy_notice_version,
                 "status": "new",
             }
             response = await client.post(
